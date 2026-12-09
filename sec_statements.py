@@ -189,7 +189,8 @@ def classify(name: str) -> str | None:
     n = name.lower()
     if "parenthetical" in n:
         return None
-    if re.search(r"balance sheet|financial position|financial condition", n):
+    if re.search(r"balance sheet|financial position|financial condition"
+                 r"|assets and liabilities|statement.{0,10}of assets", n):
         return "balance_sheet"
     if "cash flow" in n:
         return "cash_flow"
@@ -395,7 +396,8 @@ def nondim_index(store: FactStore, concept: str, ctxs: dict[str, Ctx]) -> dict:
 
 
 def dim_index(store: FactStore, concept: str, ctxs: dict[str, Ctx],
-              axis: str, member: str, require_sole_dim: bool = False) -> dict:
+              axis: str, member: str, require_sole_dim: bool = False,
+              exclude_axes: frozenset | None = None) -> dict:
     """{(start,end): fact} for concept where the context dims include (axis, member).
 
     Handles multi-dimensional XBRL contexts (e.g. IBM segments tagged with both
@@ -407,6 +409,10 @@ def dim_index(store: FactStore, concept: str, ctxs: dict[str, Ctx],
     dimension. Used for ConsolidationItemsAxis grouping members (OperatingSegmentsMember
     etc.) that are qualifiers, not actual segments — prevents them from inheriting values
     from paired geography/segment contexts.
+
+    exclude_axes: when given, skip facts whose context also contains any axis in this set.
+    Used to prevent investment-level facts (tagged with InvestmentIdentifierAxis) from
+    bleeding into sector/type aggregate lookups (EquitySecuritiesByIndustryAxis, etc.).
     """
     axis_local = axis.split(":")[-1]
     member_local = member.split(":")[-1]
@@ -419,6 +425,8 @@ def dim_index(store: FactStore, concept: str, ctxs: dict[str, Ctx],
                    for d in cx.dims):
             continue
         if require_sole_dim and len(cx.dims) > 1:
+            continue
+        if exclude_axes and any(d[0].split(":")[-1] in exclude_axes for d in cx.dims):
             continue
         key = (cx.start, cx.end)
         # Prefer the fact whose context has the fewest dimensions
@@ -493,11 +501,29 @@ def _is_share_concept(concept: str) -> bool:
     return bool(_SHARE_RE.search(local))
 
 
+# Axes whose facts should NOT bleed into aggregate lookups for other axes.
+# When building sector/type rows, we exclude facts that also carry InvestmentIdentifierAxis
+# (per-investment level) to prevent wrong values from appearing in aggregate rows.
+_INVESTMENT_LEVEL_AXES = frozenset({"InvestmentIdentifierAxis"})
+
+
 def build_statement(lines, store, ctxs, labels, kind, axis_members=None):
     duration = kind != "balance_sheet"
     if axis_members is None:
         axis_members = {}
     idxs = {l.concept: nondim_index(store, l.concept, ctxs) for l in lines if not l.abstract}
+
+    # Determine whether each concept has any InvestmentIdentifierAxis facts
+    # (used to annotate blank rows as "investment-level only")
+    inv_level_concepts: set = set()
+    for l in lines:
+        if not l.abstract and store.by_local.get(l.concept.split(":")[-1]):
+            for f in store.get(l.concept):
+                cx = ctxs.get(f["ctx"])
+                if cx and any(d[0].split(":")[-1] == "InvestmentIdentifierAxis"
+                              for d in cx.dims):
+                    inv_level_concepts.add(l.concept)
+                    break
 
     counts = defaultdict(int)
     for idx in idxs.values():
@@ -509,8 +535,12 @@ def build_statement(lines, store, ctxs, labels, kind, axis_members=None):
         if l.abstract:
             continue
         for axis, members in axis_members.items():
+            axis_local = axis.split(":")[-1]
+            excl = (_INVESTMENT_LEVEL_AXES
+                    if axis_local not in _INVESTMENT_LEVEL_AXES else None)
             for member in members:
-                for k in dim_index(store, l.concept, ctxs, axis, member):
+                for k in dim_index(store, l.concept, ctxs, axis, member,
+                                   exclude_axes=excl):
                     if (k[0] is not None) == duration:
                         counts[k] += 1
     if not counts:
@@ -529,15 +559,20 @@ def build_statement(lines, store, ctxs, labels, kind, axis_members=None):
         base = {"line": n, "depth": l.depth, "concept": l.concept, "label": label,
                 "abstract": l.abstract, "total": bool(pref and "total" in pref.lower()),
                 "negated": negated, "preferred_label": pref.rsplit("/", 1)[-1] if pref else None,
-                "dimension_member": ""}
+                "dimension_member": "",
+                "investment_level_only": False}
 
         # Collect member rows first (needed to decide whether to drop the plain row)
         member_rows = []
         if not l.abstract:
             for axis, members in axis_members.items():
+                axis_local = axis.split(":")[-1]
+                excl = (_INVESTMENT_LEVEL_AXES
+                        if axis_local not in _INVESTMENT_LEVEL_AXES else None)
                 for member in members:
                     sole = member.split(":")[-1] in CONSOLIDATION_MEMBERS
-                    didx = dim_index(store, l.concept, ctxs, axis, member, require_sole_dim=sole)
+                    didx = dim_index(store, l.concept, ctxs, axis, member,
+                                     require_sole_dim=sole, exclude_axes=excl)
                     if not any(_lookup(didx, c, pref) is not None for c in cols):
                         continue
                     mem_label = (labels.get(member, {}).get(STD_LABEL)
@@ -561,6 +596,10 @@ def build_statement(lines, store, ctxs, labels, kind, axis_members=None):
                     v = -f["value"] if negated else f["value"]
                     all_empty = False
             plain[col_label(c)] = v
+
+        # Mark row as investment-level-only when it's blank but tagged per-investment
+        if not l.abstract and all_empty and not member_rows:
+            plain["investment_level_only"] = l.concept in inv_level_concepts
 
         # Emit plain row first (drop only if non-abstract, all-empty, and member rows exist)
         if not l.abstract and all_empty and member_rows:
@@ -747,6 +786,15 @@ def to_markdown(df: pd.DataFrame, kind: str, ticker: str = "",
         all_empty = all(pd.isna(r[c]) for c in vals)
 
         if is_abstract and all_empty and depth == 0:
+            continue
+
+        # Investment-level-only blank row: show indicator instead of silent blank
+        inv_level = bool(r.get("investment_level_only", False))
+        if not is_abstract and all_empty and not dim and inv_level:
+            label_clean = re.sub(r'\s*\[Member\]$', '', r["label"] or "", flags=re.IGNORECASE).strip()
+            tag = f" `{concept}`" if (concept and include_tags) else ""
+            cell_label = f"{indent}{label_clean}{tag}"
+            lines.append(f"| {cell_label} | " + " | ".join("*→ get_holdings*" for _ in vals) + " |")
             continue
 
         # Dedup: plain rows appear first; skip a member row whose values are identical to
@@ -1223,7 +1271,7 @@ def build_filing(sec: SEC, ticker: str, form: str = "10-K", nth: int = 0) -> dic
 
 
 META = ("line", "depth", "concept", "abstract", "total", "negated", "preferred_label",
-        "dimension_member")
+        "dimension_member", "investment_level_only")
 
 
 def presentable_df(df: pd.DataFrame) -> pd.DataFrame:

@@ -3,7 +3,7 @@
   "name": "sec-financials",
   "display_name": "SEC Financials",
   "version": "1.0.0",
-  "description": "As-reported financial data from SEC EDGAR for any US public company. Pulls income statements, balance sheets, cash flow statements, and notes directly from XBRL filings.",
+  "description": "As-reported financial data from SEC EDGAR for any US public company, BDC, or mutual fund. Pulls income statements, balance sheets, cash flow statements, notes, BDC Schedule of Investments (per-investment rates/amounts), and mutual fund overview data directly from XBRL filings.",
   "author": {
     "name": "YCharts",
     "email": "developers@ycharts.com",
@@ -43,8 +43,24 @@
     {
       "name": "discover",
       "description": "List all notes in a specific filing category"
+    },
+    {
+      "name": "fund_start",
+      "description": "Show mutual fund overview (expense ratios, net assets, turnover) from N-CSR filing"
+    },
+    {
+      "name": "fund_prospectus",
+      "description": "Detailed fee and expense breakdown from a fund's 485BPOS prospectus filing"
+    },
+    {
+      "name": "fund_search",
+      "description": "Search for a mutual fund by ticker symbol or name"
+    },
+    {
+      "name": "get_holdings",
+      "description": "Per-investment Schedule of Investments for BDCs — rates, fair value, cost, par, % of net assets, with type/industry aggregates and filtering"
     }
   ],
-  "keywords": ["SEC", "EDGAR", "financials", "XBRL", "stocks", "earnings"],
+  "keywords": ["SEC", "EDGAR", "financials", "XBRL", "stocks", "earnings", "mutual funds", "OEF", "BDC", "schedule of investments"],
   "license": "MIT"
 }

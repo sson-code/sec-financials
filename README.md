@@ -95,13 +95,30 @@ Fetch the same statement for multiple companies and compare side by side in one 
 ## Setup
 
 1. Download the zip and unzip it anywhere (e.g. your Downloads folder)
+
+### Mac / Linux
+
 2. Open Terminal — press **Cmd + Space**, type **Terminal**, press Enter
 3. Drag the unzipped folder into the Terminal window, then type `/install.sh` and press Enter:
 ```
-/Users/you/Downloads/sec-financials/install.sh
+/Users/you/Downloads/sec-financials-main/install.sh
 ```
 4. Follow the prompts — it will ask for your name and email (required by the SEC to identify API clients)
 5. Restart Claude Desktop or Claude Code when done
+
+### Windows
+
+2. Drag the **sec-financials-windows** folder into your **Downloads** folder
+3. Open PowerShell — press **Windows key**, type **PowerShell**, hit Enter
+4. Paste this and hit Enter:
+```
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\Downloads\sec-financials-windows\install.ps1"
+```
+5. Type your full name and hit Enter
+6. Type your email address and hit Enter
+7. If it asks about Claude Desktop — type **y** and hit Enter
+8. Restart Claude Desktop or Claude Code
+9. Ask Claude: **"Show me Apple's latest income statement"**
 
 ---
 

@@ -9,6 +9,8 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 import sec_statements as lib
+import fund_statements as fund_lib
+import bdc_holdings as bdc_lib
 from mcp.server.fastmcp import FastMCP
 
 # Load user agent from config.json (same directory as this file), fall back to env var
@@ -65,6 +67,30 @@ detail sub-tables — call list_sections(ticker) to find them.
 - No business commentary unless the user explicitly asks for analysis.
 - Never estimate or fill in missing values.
 - Never set include_tags=True unless the user explicitly asks to see XBRL tags.
+
+## BDC Schedule of Investments
+For per-investment SOI data (rates, amounts, dates), use get_holdings():
+- get_holdings(cik_or_ticker): Returns one row per investment/tranche from XBRL.
+  Columns: company name, affiliation, spread, floor, all-in rate, PIK rate, par, cost,
+  fair value, % of net assets, maturity date (filer-dependent).
+- summary=True returns aggregate stats: position count, FV by type/industry, PIK summary.
+- Paginate with limit= and offset= (default limit=200).
+- Filter with filters= key=value pairs (affiliation, investment_type, pik_flag, company_contains).
+- Known gaps: non-accrual (HTML only for BCRED), industry per investment (BCRED/ARCC),
+  investment type per investment (BCRED/ARCC). ADS-style filers encode these in member labels.
+
+## Mutual Funds
+For mutual fund data (open-end funds), use the fund tools instead of corporate tools:
+- fund_search(query): Search for a fund by ticker symbol or name.
+- fund_start(ticker): Shows fund overview (expense ratios, net assets, turnover, etc.)
+  from the latest N-CSR or N-CSRS filing. Use nth to go back to older filings.
+- fund_prospectus(ticker): Detailed fee breakdown from the latest 485BPOS prospectus filing.
+  Shows management fees, 12b-1 fees, other expenses, gross/net expense ratios, fee waivers,
+  sales loads, and expense examples per share class.
+
+Fund tickers come from the SEC's mutual fund ticker file (separate from stock tickers).
+One CIK can cover multiple fund series, each with multiple share classes.
+Data comes from the OEF (Open-End Fund) taxonomy, not US-GAAP.
 """)
 
 
@@ -195,6 +221,21 @@ def list_sections(ticker: str, period: str = "") -> str:
             if k in roles:
                 lines.append(f"  {k}")
 
+        # Non-core statements (SOI for BDCs, etc.) — in Statements category but not CORE
+        core_titles = {v["title"] for v in roles.values()}
+        other_stmts = [r for r in all_roles
+                       if r["category"].lower() == "statements"
+                       and r["short_name"] not in core_titles]
+        if other_stmts:
+            lines.append("")
+            lines.append("OTHER STATEMENTS")
+            for r in other_stmts:
+                n = r["short_name"]
+                if any(k in n.lower() for k in ("schedule of investments", "investments")):
+                    lines.append(f"  {n}  → use get_holdings('{ticker}') for investment-level data")
+                else:
+                    lines.append(f"  {n}  (pass to get_statement)")
+
         # Group by category, show Notes inline, summarise others by count
         from collections import defaultdict
         by_cat: dict = defaultdict(list)
@@ -290,8 +331,21 @@ def get_statement(ticker: str, section: str = "income_statement",
         if period == "quarterly" and section in CORE:
             # One 10-Q: current quarter + prior year comparison (2 columns, as filed)
             resources = _fetch_quarterly(sec, ticker, nth)
-            pre, lab, _, ctxs, store, roles, _, meta = resources
+            pre, lab, _, ctxs, store, roles, summary_q, meta = resources
             if section not in roles:
+                # BDC fallback: search all roles for balance_sheet equivalent
+                if section == "balance_sheet":
+                    all_roles_q = lib.list_all_roles(summary_q)
+                    bs_role = next((r for r in all_roles_q
+                                    if lib.classify(r["short_name"]) == "balance_sheet"), None)
+                    if bs_role:
+                        lines, _, axis_members, _ = lib.statement_lines(pre, bs_role["role"])
+                        df, _ = lib.build_statement(lines, store, ctxs, lab, "balance_sheet",
+                                                     axis_members)
+                        if not df.empty:
+                            return _header(meta) + lib.to_markdown(
+                                df, bs_role["short_name"], ticker, prefer_months=None,
+                                include_tags=include_tags)
                 return f"No {section} found in {ticker}'s latest 10-Q."
             lines, _, axis_members, _ = lib.statement_lines(pre, roles[section]["role"])
             df, _ = lib.build_statement(lines, store, ctxs, lab, section, axis_members)
@@ -312,6 +366,19 @@ def get_statement(ticker: str, section: str = "income_statement",
 
         if section in CORE:
             if section not in roles:
+                # For BDCs: "Statement of Assets and Liabilities" maps to balance_sheet
+                # but classify() should catch it now. If still not found, search all_roles.
+                if section == "balance_sheet":
+                    bs_role = next((r for r in all_roles
+                                    if lib.classify(r["short_name"]) == "balance_sheet"), None)
+                    if bs_role:
+                        lines, _, axis_members, _ = lib.statement_lines(pre, bs_role["role"])
+                        df, _ = lib.build_statement(lines, store, ctxs, lab, "balance_sheet",
+                                                     axis_members)
+                        if not df.empty:
+                            return _header(meta) + lib.to_markdown(
+                                df, bs_role["short_name"], ticker, prefer_months=None,
+                                include_tags=include_tags)
                 available = [k for k in CORE if k in roles]
                 return (f"'{section}' not found in {ticker}'s latest filing. "
                         f"Available core statements: {', '.join(available)}")
@@ -465,6 +532,21 @@ def start_company(ticker: str, period: str = "") -> str:
             if key in roles:
                 lines.append(f"  {display}")
 
+        # Non-core statements (SOI for BDCs, etc.)
+        core_titles = {v["title"] for v in roles.values()}
+        other_stmts = [r for r in all_roles
+                       if r["category"].lower() == "statements"
+                       and r["short_name"] not in core_titles]
+        if other_stmts:
+            lines.append("")
+            lines.append("Other Statements")
+            for r in other_stmts:
+                n = r["short_name"]
+                if any(k in n.lower() for k in ("schedule of investments", "investments")):
+                    lines.append(f"  {n}  → use get_holdings('{ticker}')")
+                else:
+                    lines.append(f"  {n}")
+
         notes = [r["short_name"] for r in all_roles if r["category"] == "Notes"]
         if notes:
             lines.append("")
@@ -476,6 +558,193 @@ def start_company(ticker: str, period: str = "") -> str:
     except Exception as e:
         return f"Error: {e}"
 
+
+
+# ----------------------------------------------------------------- fund tools
+
+@mcp.tool()
+def fund_start(ticker: str, nth: int = 0) -> str:
+    """Show mutual fund overview — expense ratios, net assets, turnover, and more
+    from the latest N-CSR / N-CSRS filing.
+    Call this when the user asks about a mutual fund.
+
+    Args:
+        ticker: Fund ticker (e.g. VFINX, FXAIX) or CIK number.
+        nth: Filing index (0 = latest, 1 = previous, etc.)
+    """
+    try:
+        sec = _sec()
+        ctxs, store, meta = fund_lib.fetch_fund_resources(sec, ticker, nth)
+        allowed = fund_lib._series_members(store, ctxs, meta.get("class_id"))
+
+        lines = [
+            f"{meta['company']} | {meta['form']} for {meta['period']} "
+            f"(filed {meta['filed']})"
+        ]
+        if meta.get("series_id"):
+            lines.append(f"Series: {meta['series_id']} | Class: {meta['class_id']}")
+        lines.append("")
+
+        lines.append(fund_lib.fund_overview(store, ctxs, allowed))
+
+        lines.append("")
+        lines.append("Also available:")
+        lines.append("  fund_prospectus(ticker) — detailed fee breakdown from 485BPOS prospectus")
+
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Error: {e}"
+
+
+@mcp.tool()
+def fund_prospectus(ticker: str, nth: int = 0) -> str:
+    """Detailed fee and expense breakdown from the fund's latest prospectus (485BPOS filing).
+    Shows management fees, 12b-1 fees, expense ratios, fee waivers, sales loads,
+    and expense examples per share class.
+
+    Args:
+        ticker: Fund ticker (e.g. VFINX, FXAIX) or CIK number.
+        nth: Filing index (0 = latest 485BPOS, 1 = previous, etc.)
+    """
+    try:
+        sec = _sec()
+        ctxs, store, meta = fund_lib.fetch_prospectus_resources(sec, ticker, nth)
+
+        lines = [
+            f"{meta['company']} | {meta['form']} filed {meta['filed']}"
+        ]
+        if meta.get("series_id"):
+            lines.append(f"Series: {meta['series_id']} | Class: {meta['class_id']}")
+        lines.append("")
+
+        lines.append(fund_lib.fund_fees(
+            store, ctxs, meta.get("series_id"), meta.get("class_id"),
+            sec=sec, cik=meta["cik"],
+        ))
+
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Error: {e}"
+
+
+@mcp.tool()
+def fund_search(query: str) -> str:
+    """Search for a mutual fund by ticker symbol or name.
+    Returns matching funds with their tickers and CIK numbers.
+
+    Args:
+        query: Fund ticker symbol (e.g. VFINX) or fund name (e.g. 'Fidelity Contrafund').
+    """
+    try:
+        sec = _sec()
+
+        # Try symbol search first
+        results = fund_lib.fund_search_tickers(sec, query)
+        if results:
+            lines = [f"Found {len(results)} ticker match(es):"]
+            for r in results:
+                sym = r["symbol"] or "(no ticker)"
+                lines.append(
+                    f"  {sym} — CIK {r['cik']} (Series {r['series_id']})"
+                )
+            lines.append("")
+            lines.append("Use fund_start(ticker) to view fund data.")
+            return "\n".join(lines)
+
+        # Fall back to EDGAR full-text search
+        results = fund_lib.fund_search_edgar(sec, query)
+        if results:
+            lines = [f"Found {len(results)} EDGAR result(s):"]
+            for r in results:
+                lines.append(
+                    f"  {r['company']} — CIK {r['cik']} (filed {r['filed']})"
+                )
+            lines.append("")
+            lines.append("Use fund_start(CIK) with the CIK number to view fund data.")
+            return "\n".join(lines)
+
+        return f"No results found for '{query}'. Try a different ticker or name."
+    except Exception as e:
+        return f"Error: {e}"
+
+
+# ------------------------------------------------------------------- get_holdings
+
+@mcp.tool()
+def get_holdings(
+    ticker: str,
+    period: str = "quarterly",
+    nth: int = 0,
+    filters: str = "",
+    limit: int = 200,
+    offset: int = 0,
+    format: str = "table",
+    summary: bool = False,
+    include_prior: bool = False,
+) -> str:
+    """Per-investment Schedule of Investments for BDCs and similar investment companies.
+
+    Reads XBRL InvestmentIdentifierAxis facts (rates, amounts, dates) and returns
+    a flat table with one row per investment / tranche.
+
+    Reads from: 10-Q (quarterly) or 10-K / 20-F (annual) XBRL filings.
+    Cannot return: non-accrual status (tagged per-investment only in HTML, not XBRL),
+    industry (not linkable per-investment in BCRED/ARCC-style filings),
+    investment type (not linkable per-investment in BCRED/ARCC-style filings).
+
+    Args:
+        ticker: CIK number (e.g. '1803498' for BCRED) or stock ticker (e.g. 'ARCC').
+                Use CIK for non-traded BDCs.
+        period: 'quarterly' (10-Q) or 'annual' (10-K). Default 'quarterly'.
+        nth: Filing index — 0 = most recent, 1 = one filing back, etc.
+        filters: Comma-separated key=value pairs to filter rows. Supported keys:
+                 industry, investment_type, affiliation, pik_flag (true/false),
+                 company_contains (substring match).
+                 Example: "affiliation=Non-Affiliated,pik_flag=true"
+        limit: Max rows to return per call (default 200). Use offset to paginate.
+        offset: Row offset for pagination (default 0).
+        format: 'table' (markdown, default) or 'csv'.
+        summary: If True, return aggregate statistics instead of the full table.
+        include_prior: If True, include prior-period comparative rows as well.
+    """
+    try:
+        sec = _sec()
+        rows, meta = bdc_lib.build_holdings(
+            sec, ticker, period=period, nth=nth, include_prior=include_prior
+        )
+
+        # Parse filters string into dict
+        filter_dict: dict = {}
+        if filters.strip():
+            for part in filters.split(","):
+                part = part.strip()
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if k == "pik_flag":
+                        filter_dict[k] = v.lower() in ("true", "1", "yes")
+                    elif k == "non_accrual":
+                        filter_dict[k] = v.lower() in ("true", "1", "yes") or v
+                    else:
+                        filter_dict[k] = v
+
+        filtered = bdc_lib._apply_filters(rows, filter_dict)
+        total = len(filtered)
+
+        if summary:
+            net_assets = meta.get("net_assets")
+            company = meta.get("company", ticker)
+            bs_date = meta.get("balance_sheet_date", meta.get("period", ""))
+            filed = meta.get("filed", "")
+            hdr = f"{company} | Holdings Summary | {bs_date} (filed {filed})\n\n"
+            return hdr + bdc_lib.holdings_summary(filtered, net_assets, meta=meta)
+
+        return bdc_lib.format_holdings_table(
+            filtered, total, meta,
+            offset=offset, limit=limit, fmt=format,
+        )
+    except Exception as e:
+        return f"Error: {e}"
 
 
 # ------------------------------------------------------------------- prompts
